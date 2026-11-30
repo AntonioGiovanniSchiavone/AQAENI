@@ -4,7 +4,7 @@
 
 Progetto per il corso di *Sistemi Intelligenti per Internet* (Prof. Giuseppe Sansonetti), Corso di Laurea Magistrale in Ingegneria Informatica, Università Roma Tre.
 
-> Il nome è un rebus della domanda calabrese *«a cu' apparteni?»* («a chi appartieni?»), con cui nei paesi si chiedeva a qualcuno la sua famiglia: **AQA** si legge «a cu' a-», il simbolo **∈** si legge «appartiene a», **NI** chiude la parola.
+> Il nome è un rebus della domanda calabrese *«a cu' apparteni?»* («a chi appartieni?»), con cui nei paesi si chiedeva a qualcuno la sua famiglia: **AQA** si legge «a cu' a-», il simbolo **∈** si legge «parte», **NI** chiude la parola.
 
 ---
 
