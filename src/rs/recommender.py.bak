@@ -1,0 +1,474 @@
+"""
+src/rs/recommender.py — Fase 4 Sessione B: Baseline RS + Valutazione Comparativa
+Decisioni: D87, D88, D91, D94, D96
+
+Algoritmi implementati:
+  1. Random          — suggerisce persone a caso dalla stessa community
+  2. MostConnected   — suggerisce le persone con più archi nel grafo (non-personalizzata)
+  3. SameNameDecade  — stesso soundex cognome + stessa decade nascita (senza community) (D94)
+  4. Neighborhood    — vicini diretti nel grafo (1 hop), ordinati per peso arco
+  5. Louvain         — membri stessa community, ordinati per score arco+Jaccard (proposto)
+
+Valutazione: leave-one-out su relazioni confidence > 0.90 (D88)
+Metriche: S@5, S@10, nDCG@10 + t-test Louvain vs SameNameDecade (p < 0.05)
+
+Uso:
+  python src/rs/recommender.py
+  python src/rs/recommender.py --dry-run          # non scrive, mostra solo tabella
+  python src/rs/recommender.py --eval-sample 2000 # più campione per t-test robusto
+  python src/rs/recommender.py --run-id 2         # usa run Louvain specifico
+  python src/rs/recommender.py --algo louvain     # esegue solo un algoritmo
+"""
+
+import os, sys, math, random, argparse, json, time
+from datetime import datetime
+from collections import Counter, defaultdict
+
+import psycopg2
+import psycopg2.extras
+
+try:
+    from scipy import stats as scipy_stats
+    HAS_SCIPY = True
+except ImportError:
+    HAS_SCIPY = False
+
+SCRIPT_VERSION = 'v2'
+
+# ── Progress bar ──────────────────────────────────────────────────────────────
+
+def progress(current, total, label='', width=40, prefix='[rs]'):
+    pct  = current / max(total, 1)
+    done = int(pct * width)
+    bar  = '█' * done + '░' * (width - done)
+    sys.stdout.write(f'\r{prefix} [{bar}] {pct*100:5.1f}% {current:,}/{total:,} {label}')
+    sys.stdout.flush()
+    if current >= total:
+        sys.stdout.write('\n')
+        sys.stdout.flush()
+
+# ── Argomenti ─────────────────────────────────────────────────────────────────
+
+def parse_args():
+    p = argparse.ArgumentParser(description='Baseline RS + valutazione comparativa')
+    p.add_argument('--dry-run',     action='store_true',
+                   help='Solo mostra risultati, non scrive nel DB')
+    p.add_argument('--eval-sample', type=int, default=1000,
+                   help='N. relazioni per leave-one-out (default: 1000)')
+    p.add_argument('--seed',        type=int, default=42)
+    p.add_argument('--run-id',      type=int, default=None,
+                   help='ID run Louvain da usare (default: ultimo)')
+    p.add_argument('--algo',        type=str, default='all',
+                   choices=['all','random','mostconnected','samenamedecade',
+                            'neighborhood','louvain'],
+                   help='Esegui solo un algoritmo (default: all)')
+    p.add_argument('--k',           type=int, default=10,
+                   help='Top-K per S@K e nDCG@K (default: 10)')
+    return p.parse_args()
+
+def get_conn():
+    url = os.environ.get('DATABASE_URL',
+          'postgresql://genealogia_user:genealogia_pass@localhost:5433/genealogia')
+    return psycopg2.connect(url)
+
+# ── Caricamento dati ──────────────────────────────────────────────────────────
+
+def load_graph_edges(conn, min_confidence=0.70):
+    """Carica gli archi gold_relation come dizionario di adiacenza pesato."""
+    print('[rs] Caricamento archi grafo...')
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT person_a_id, person_b_id, confidence
+            FROM gold.gold_relation
+            WHERE relation_type IN ('father_of','mother_of','spouse_of','godparent_of')
+              AND confidence >= %s
+        """, [min_confidence])
+        rows = cur.fetchall()
+
+    # Grafo come dict: person_id → {neighbor_id: weight}
+    graph = defaultdict(dict)
+    degrees = Counter()
+    for a, b, conf in rows:
+        w = float(conf)
+        # Prendi il peso massimo se l'arco esiste già
+        if b not in graph[a] or graph[a][b] < w:
+            graph[a][b] = w
+            graph[b][a] = w
+        degrees[a] += 1
+        degrees[b] += 1
+
+    print(f'[rs] Grafo: {len(graph):,} nodi, {len(rows):,} archi')
+    return graph, degrees
+
+def load_community_partition(conn, run_id=None):
+    """Carica partition Louvain: {person_id: community_id}."""
+    print('[rs] Caricamento community partition...')
+    with conn.cursor() as cur:
+        if run_id is None:
+            # Prendi l'ultimo run Louvain (non quelli del recommender)
+            cur.execute("""
+                SELECT MAX(id) FROM rs.run_log
+                WHERE script_version NOT LIKE 'recommender%'
+            """)
+            run_id = cur.fetchone()[0]
+        cur.execute("""
+            SELECT person_id, community_id
+            FROM rs.person_community
+            WHERE run_id = %s
+        """, [run_id])
+        rows = cur.fetchall()
+
+    partition = {pid: cid for pid, cid in rows}
+    comm_members = defaultdict(list)
+    for pid, cid in partition.items():
+        comm_members[cid].append(pid)
+
+    print(f'[rs] Partition run_id={run_id}: {len(partition):,} nodi, '
+          f'{len(comm_members):,} community')
+    return partition, comm_members, run_id
+
+def load_person_features(conn):
+    """Carica soundex e birth_year_estimated per SameNameDecade."""
+    print('[rs] Caricamento feature persone (soundex + birth_year)...')
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT gp.id,
+                   pm.name_last_soundex,
+                   gp.birth_year
+            FROM gold.gold_person gp
+            LEFT JOIN LATERAL (
+                SELECT pm2.name_last_soundex
+                FROM clean.clean_person_mention pm2
+                WHERE pm2.gold_person_id = gp.id
+                  AND pm2.name_last_soundex IS NOT NULL
+                LIMIT 1
+            ) pm ON true
+        """)
+        rows = cur.fetchall()
+
+    features = {}
+    for pid, soundex, birth_year in rows:
+        decade = (birth_year // 10 * 10) if birth_year else None
+        features[pid] = {'soundex': soundex, 'decade': decade}
+
+    # Indice soundex+decade → [person_ids]
+    snd_decade_index = defaultdict(list)
+    for pid, f in features.items():
+        if f['soundex'] and f['decade']:
+            key = f"{f['soundex']}_{f['decade']}"
+            snd_decade_index[key].append(pid)
+
+    print(f'[rs] Feature caricate: {len(features):,} persone, '
+          f'{len(snd_decade_index):,} bucket soundex+decade')
+    return features, snd_decade_index
+
+def load_test_relations(conn, sample_size, seed):
+    """Carica relazioni di test per leave-one-out (confidence > 0.90)."""
+    print(f'[rs] Caricamento relazioni di test (n={sample_size}, seed={seed})...')
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT person_a_id, person_b_id, relation_type
+            FROM gold.gold_relation
+            WHERE confidence > 0.90
+              AND relation_type IN ('father_of','mother_of','spouse_of')
+            ORDER BY random()
+            LIMIT %s
+        """, [sample_size * 3])
+        rows = cur.fetchall()
+    print(f'[rs] {len(rows):,} relazioni candidate caricate')
+    return rows
+
+# ── Metriche ──────────────────────────────────────────────────────────────────
+
+def compute_metrics(hits_k, ndcg_scores, k_vals, n_evaluated):
+    """Calcola S@K e nDCG@K per una lista di hits e score."""
+    n = max(n_evaluated, 1)
+    result = {}
+    for k in k_vals:
+        result[f's_at_{k}'] = round(sum(1 for h in hits_k if h is not None and h <= k) / n, 4)
+    result['ndcg_at_10'] = round(sum(ndcg_scores) / n, 4)
+    result['n_evaluated'] = n_evaluated
+    return result
+
+def ndcg_score(rank):
+    """nDCG@10 per un hit a posizione rank (1-indexed)."""
+    return 1.0 / math.log2(rank + 1) if rank <= 10 else 0.0
+
+# ── Algoritmi ─────────────────────────────────────────────────────────────────
+
+def algo_random(person_a, person_b, community_members, partition, rng, hide_edge=None):
+    """Random: candidati a caso dalla stessa community."""
+    if person_a not in partition or person_b not in partition:
+        return None
+    if partition[person_a] != partition[person_b]:
+        return None
+    cands = [p for p in community_members[partition[person_a]] if p != person_a]
+    if not cands:
+        return None
+    rng.shuffle(cands)
+    return cands
+
+def algo_most_connected(person_a, person_b, community_members, partition, degrees, hide_edge=None):
+    """MostConnected: candidati ordinati per grado nel grafo (non-personalizzato)."""
+    if person_a not in partition or person_b not in partition:
+        return None
+    if partition[person_a] != partition[person_b]:
+        return None
+    cands = [p for p in community_members[partition[person_a]] if p != person_a]
+    if not cands:
+        return None
+    cands.sort(key=lambda p: degrees.get(p, 0), reverse=True)
+    return cands
+
+def algo_same_name_decade(person_a, person_b, features, snd_decade_index, hide_edge=None):
+    """SameNameDecade (D94): stesso soundex cognome + stessa decade — senza community."""
+    if person_a not in features or person_b not in features:
+        return None
+    fa = features[person_a]
+    if not fa['soundex'] or not fa['decade']:
+        return None
+    key = f"{fa['soundex']}_{fa['decade']}"
+    cands = [p for p in snd_decade_index.get(key, []) if p != person_a]
+    if not cands:
+        return None
+    # Ordina per bucket size (proxy popolarità) — nessuna personalizzazione
+    return cands
+
+def algo_neighborhood(person_a, person_b, graph, hide_edge=None):
+    """Neighborhood: vicini diretti (1 hop) ordinati per peso arco.
+    Leave-one-out corretto: rimuove temporaneamente l'arco A↔B prima di raccomandare.
+    Senza questo fix, B è sempre il primo candidato → S@K artificialmente alto.
+    """
+    if person_a not in graph:
+        return None
+    # Copia locale dei vicini senza l'arco nascosto
+    neighbors = {p: w for p, w in graph[person_a].items()
+                 if p != person_a and (hide_edge is None or p != hide_edge[1])}
+    if not neighbors:
+        return None
+    cands = sorted(neighbors, key=lambda p: neighbors[p], reverse=True)
+    return cands
+
+def algo_louvain(person_a, person_b, community_members, partition, graph, hide_edge=None):
+    """Louvain: membri stessa community ordinati per score arco+Jaccard.
+    Leave-one-out corretto: esclude l'arco A↔B dallo score per evitare bias.
+    """
+    if person_a not in partition or person_b not in partition:
+        return None
+    if partition[person_a] != partition[person_b]:
+        return None
+    cands = [p for p in community_members[partition[person_a]] if p != person_a]
+    if not cands:
+        return None
+
+    hidden_b = hide_edge[1] if hide_edge else None
+    # Vicini di A senza l'arco nascosto
+    neighbors_a = set(p for p in graph.get(person_a, {}) if p != hidden_b)
+
+    def score(pid):
+        # Non usare l'arco diretto con B nascosto
+        if pid == hidden_b:
+            direct = 0.0
+        else:
+            direct = graph[person_a].get(pid, 0.0) if person_a in graph else 0.0
+        if direct > 0:
+            return direct
+        neighbors_p = set(graph.get(pid, {}).keys())
+        union = len(neighbors_a | neighbors_p)
+        return len(neighbors_a & neighbors_p) / max(union, 1) * 0.1
+
+    cands.sort(key=score, reverse=True)
+    return cands
+
+# ── Valutazione ───────────────────────────────────────────────────────────────
+
+def evaluate_algo(name, algo_fn, test_rels, all_persons_set, k_vals, seed):
+    """
+    Leave-one-out per un singolo algoritmo.
+    Restituisce dict con metriche + lista ndcg per t-test.
+    """
+    rng = random.Random(seed)
+    hits_k = []       # rank della hit (None se miss)
+    ndcg_scores = []
+    evaluated = 0
+    skipped = 0
+
+    total = len(test_rels)
+    for i, rel in enumerate(test_rels):
+        if i % 50 == 0:
+            progress(i, total, f'{name}', prefix='[rs]')
+
+        a, b = rel['person_a_id'], rel['person_b_id']
+
+        # Entrambi devono essere nell'universo (hanno almeno una feature)
+        if a not in all_persons_set or b not in all_persons_set:
+            skipped += 1
+            continue
+
+        cands = algo_fn(a, b, hide_edge=(a, b))
+        if cands is None:
+            # Miss per mancanza di candidati o community diversa
+            ndcg_scores.append(0.0)
+            hits_k.append(None)
+            evaluated += 1
+            continue
+
+        top_k = cands[:max(k_vals)]
+        if b in top_k:
+            rank = top_k.index(b) + 1
+            hits_k.append(rank)
+            ndcg_scores.append(ndcg_score(rank))
+        else:
+            hits_k.append(None)
+            ndcg_scores.append(0.0)
+        evaluated += 1
+
+    progress(total, total, f'{name}', prefix='[rs]')
+
+    metrics = compute_metrics(hits_k, ndcg_scores, k_vals, evaluated)
+    metrics['skipped'] = skipped
+    metrics['ndcg_raw'] = ndcg_scores  # conserva per t-test
+    return metrics
+
+# ── T-test ────────────────────────────────────────────────────────────────────
+
+def ttest(scores_a, scores_b, name_a, name_b):
+    """T-test a due code tra due liste di score nDCG@10."""
+    if not HAS_SCIPY:
+        return {'note': 'scipy non disponibile — installare scipy per t-test'}
+    if len(scores_a) < 2 or len(scores_b) < 2:
+        return {'note': 'campione troppo piccolo'}
+    stat, p = scipy_stats.ttest_ind(scores_a, scores_b, equal_var=False)
+    return {
+        'stat': round(float(stat), 4),
+        'p_value': round(float(p), 6),
+        'significant': bool(p < 0.05),
+        'note': f'{name_a} vs {name_b}: p={p:.4f} {"✅ significativo" if p < 0.05 else "❌ non significativo"}'
+    }
+
+# ── Report ────────────────────────────────────────────────────────────────────
+
+def print_report(results, k_vals):
+    k5, k10 = 5, 10
+    print('\n' + '═' * 68)
+    print(f'  RECOMMENDER REPORT — {SCRIPT_VERSION}')
+    print('═' * 68)
+    header = f"  {'Algoritmo':<20} {'S@5':>7} {'S@10':>7} {'nDCG@10':>9} {'n':>6}"
+    print(header)
+    print('  ' + '─' * 64)
+    for name, m in results.items():
+        print(f"  {name:<20} {m.get('s_at_5',0):>7.3f} "
+              f"{m.get('s_at_10',0):>7.3f} "
+              f"{m.get('ndcg_at_10',0):>9.3f} "
+              f"{m.get('n_evaluated',0):>6,}")
+
+    # T-test Louvain vs SameNameDecade
+    if 'Louvain' in results and 'SameNameDecade' in results:
+        print('\n  T-test (Welch, due code, nDCG@10):')
+        tt = ttest(
+            results['Louvain'].get('ndcg_raw', []),
+            results['SameNameDecade'].get('ndcg_raw', []),
+            'Louvain', 'SameNameDecade'
+        )
+        print(f"  {tt.get('note', tt)}")
+
+    print('═' * 68)
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    args = parse_args()
+    t_start = time.time()
+    run_algos = args.algo  # 'all' o nome specifico
+
+    print(f'\n[rs] recommender.py {SCRIPT_VERSION} — avvio {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
+    if args.dry_run:
+        print('[rs] DRY-RUN: nessuna scrittura nel DB')
+
+    conn = get_conn()
+    try:
+        # ── Caricamento dati ─────────────────────────────────────────────────
+        graph, degrees   = load_graph_edges(conn)
+        partition, comm_members, run_id = load_community_partition(conn, args.run_id)
+        features, snd_idx = load_person_features(conn)
+        test_candidates  = load_test_relations(conn, args.eval_sample, args.seed)
+
+        # Universo: persone presenti sia nel grafo che nella partition
+        all_persons_set = set(partition.keys()) | set(graph.keys())
+
+        # Filtra test_rels: entrambi i nodi devono essere nell'universo
+        test_rels = [r for r in test_candidates
+                     if r['person_a_id'] in all_persons_set
+                     and r['person_b_id'] in all_persons_set
+                     ][:args.eval_sample]
+        print(f'[rs] {len(test_rels):,} relazioni di test valide (su {len(test_candidates):,} candidate)')
+
+        k_vals = [5, args.k]
+
+        # ── Definizione algoritmi come closure ───────────────────────────────
+        rng = random.Random(args.seed)
+        algos = {}
+
+        if run_algos in ('all', 'random'):
+            algos['Random'] = lambda a, b, hide_edge=None: algo_random(
+                a, b, comm_members, partition, random.Random(args.seed + hash((a,b)) % 10000), hide_edge)
+
+        if run_algos in ('all', 'mostconnected'):
+            algos['MostConnected'] = lambda a, b, hide_edge=None: algo_most_connected(
+                a, b, comm_members, partition, degrees, hide_edge)
+
+        if run_algos in ('all', 'samenamedecade'):
+            algos['SameNameDecade'] = lambda a, b, hide_edge=None: algo_same_name_decade(
+                a, b, features, snd_idx, hide_edge)
+
+        if run_algos in ('all', 'neighborhood'):
+            algos['Neighborhood'] = lambda a, b, hide_edge=None: algo_neighborhood(a, b, graph, hide_edge)
+
+        if run_algos in ('all', 'louvain'):
+            algos['Louvain'] = lambda a, b, hide_edge=None: algo_louvain(
+                a, b, comm_members, partition, graph, hide_edge)
+
+        # ── Valutazione ──────────────────────────────────────────────────────
+        results = {}
+        for name, fn in algos.items():
+            print(f'\n[rs] Valutazione {name}...')
+            t0 = time.time()
+            m = evaluate_algo(name, fn, test_rels, all_persons_set, k_vals, args.seed)
+            elapsed = time.time() - t0
+            print(f'[rs] {name}: S@5={m["s_at_5"]:.3f}  S@10={m["s_at_10"]:.3f}  '
+                  f'nDCG@10={m["ndcg_at_10"]:.3f}  n={m["n_evaluated"]:,}  ({elapsed:.1f}s)')
+            results[name] = m
+
+        # ── Report ───────────────────────────────────────────────────────────
+        print_report(results, k_vals)
+
+        # ── Salvataggio nel DB ───────────────────────────────────────────────
+        if not args.dry_run:
+            print('\n[rs] Salvataggio risultati in rs.run_log (notes)...')
+            summary = {name: {k: v for k, v in m.items() if k != 'ndcg_raw'}
+                       for name, m in results.items()}
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO rs.run_log
+                      (run_date, script_version, resolution, include_godparent,
+                       min_confidence, n_nodes, n_edges, n_communities,
+                       modularity, singleton_count, notes)
+                    VALUES (%s, %s, 0, false, 0.70, %s, %s, 0, 0, 0, %s)
+                    RETURNING id
+                """, (datetime.now(),
+                      f'recommender_{SCRIPT_VERSION}',
+                      len(all_persons_set),
+                      sum(len(v) for v in graph.values()) // 2,
+                      json.dumps({'baselines': summary, 'run_id_louvain': run_id})))
+                rec_run_id = cur.fetchone()[0]
+            conn.commit()
+            print(f'[rs] Risultati salvati — run_id={rec_run_id}')
+
+        total_time = time.time() - t_start
+        print(f'\n[rs] Completato in {total_time:.1f}s')
+
+    finally:
+        conn.close()
+
+if __name__ == '__main__':
+    main()

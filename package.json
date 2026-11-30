@@ -1,0 +1,38 @@
+{
+  "name": "genealogia-calabria",
+  "version": "1.0.0",
+  "description": "Sistema analisi genealogica registri parrocchiali calabresi 1600-1800",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "ingest": "node src/ingest.js",
+    "ingest:skip-crawl": "node src/ingest.js --skip-crawl",
+    "ingest:crawl-only": "node src/ingest.js --crawl-only",
+    "ingest:force": "node src/ingest.js --force-download",
+    "crawl": "node src/crawler.js",
+    "parse": "node src/parser.js",
+    "clean": "node --env-file=.env src/cleaner.js",
+    "test": "node --test src/parser.test.js",
+    "test:watch": "node --test --watch src/parser.test.js",
+    "test:cleaner": "node --test --env-file=.env.test src/cleaner.test.js",
+    "test:all": "node --test src/parser.test.js && node --test --env-file=.env.test src/cleaner.test.js",
+    "features": "node --env-file=.env src/populate-features.js",
+    "features:dry": "node --env-file=.env src/populate-features.js --dry-run",
+    "resolve": "node --max-old-space-size=4096 --env-file=.env src/resolver.js",
+    "resolve:dry": "node --max-old-space-size=4096 --env-file=.env src/resolver.js --dry-run",
+    "resolve:test": "node --max-old-space-size=4096 --env-file=.env src/resolver.js --locality armo --dry-run",
+    "resolve:fase6": "node --max-old-space-size=4096 --env-file=.env src/resolver.js --resume-from=FASE6",
+    "validate:gold": "node --env-file=.env src/validate-gold.js",
+	"blocking:experiment": "node --env-file=.env src/blocking-experiment.js",
+    "blocking:experiment:full": "node --env-file=.env src/blocking-experiment.js --full"
+  },
+  "dependencies": {
+    "axios": "^1.7.0",
+    "dotenv": "^16.4.0",
+    "jsdom": "^25.0.0",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {}
+}

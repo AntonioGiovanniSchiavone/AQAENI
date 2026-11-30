@@ -1,0 +1,129 @@
+services:
+  # ─────────────────────────────────────────────
+  # PostgreSQL 16.3 — tuning per host 32GB / Docker 24GB
+  # D201 (12/05): aggiunto tuning parametri per FASE 5 resolver.
+  # Default Postgres (shared_buffers=128MB) erano per laptop 4GB
+  # e causavano fase 5 in 12h invece di 15 min su gold_match_evidence.
+  # Razionale:
+  #   shared_buffers=6GB    → 25% RAM Docker, dataset principale in RAM
+  #   work_mem=128MB        → riduce spill su disco in sort/hash (era 4MB)
+  #   maintenance_work_mem=1GB → VACUUM/REINDEX accelerati 10x
+  #   effective_cache_size=18GB → planner sceglie strategie aggressive
+  #   random_page_cost=1.1  → indica SSD (default 4 = HDD)
+  #   wal_buffers + checkpoint_* → ottimizza write-ahead log per batch INSERT
+  # ─────────────────────────────────────────────
+  postgres:
+    image: postgres:16.3-alpine
+    container_name: genealogia_postgres
+    restart: unless-stopped
+    command: >
+      postgres
+      -c shared_buffers=6GB
+      -c work_mem=128MB
+      -c maintenance_work_mem=1GB
+      -c effective_cache_size=18GB
+      -c wal_buffers=64MB
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c max_parallel_workers_per_gather=4
+      -c max_parallel_workers=8
+      -c max_parallel_maintenance_workers=4
+      -c synchronous_commit=off
+      -c wal_compression=on
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    shm_size: 1gb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - genealogia_net
+
+  # ─────────────────────────────────────────────
+  # Flyway — esegue le migration V001..V024 + R__
+  # Si avvia dopo postgres e termina (exit 0)
+  # ─────────────────────────────────────────────
+  flyway:
+    image: flyway/flyway:10-alpine
+    container_name: genealogia_flyway
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      -url=jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      -user=${POSTGRES_USER}
+      -password=${POSTGRES_PASSWORD}
+      -locations=filesystem:/flyway/sql
+      -connectRetries=10
+      migrate
+    volumes:
+      - ./migrations:/flyway/sql:ro
+    networks:
+      - genealogia_net
+
+  # ─────────────────────────────────────────────
+  # pgAdmin 4
+  # ─────────────────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: genealogia_pgadmin
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - ./pgadmin_data:/var/lib/pgadmin
+    networks:
+      - genealogia_net
+
+  # ─────────────────────────────────────────────
+  # Python RS — Louvain community detection
+  # Profilo: rs — non parte con docker compose up standard
+  # Uso: docker compose --profile rs run --rm python-rs python src/rs/louvain.py
+  # ─────────────────────────────────────────────
+  python-rs:
+    build:
+      context: .
+      dockerfile: Dockerfile.rs
+    image: genealogia_python_rs:latest
+    container_name: genealogia_python_rs
+    profiles:
+      - rs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: ["python", "src/rs/louvain.py"]
+    networks:
+      - genealogia_net
+
+volumes:
+  postgres_data:
+
+networks:
+  genealogia_net:
+    driver: bridge

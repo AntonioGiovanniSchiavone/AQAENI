@@ -1,0 +1,18 @@
+# requirements-rs.txt — dipendenze Python per il modulo RS (Fase 4 + D175 + D184)
+# Decisione D108: versioni fissate per riproducibilità
+
+psycopg2-binary==2.9.9
+networkx==3.2.1
+python-louvain==0.16
+pandas==2.1.4
+numpy==1.26.3
+scipy==1.11.4
+
+# D175: Community detection con Leiden — confronto A/B con Louvain
+igraph==0.11.6
+leidenalg==0.10.2
+
+# D184 (Fase 6): Node2Vec embeddings + multiple comparisons
+gensim==4.3.2
+scikit-learn==1.3.2
+scikit-posthocs==0.7.0
